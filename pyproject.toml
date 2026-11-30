@@ -13,7 +13,7 @@ dependencies = [
     "bs4>=0.0.2,<0.0.3",
     "requests-cache>=1.2.1,<2",
     "pillow>=12.3.0,<14",
-    "httpx>=0.28.1,<0.29",
+    "httpx>=0.28.1,<0.30",
 ]
 
 [dependency-groups]
