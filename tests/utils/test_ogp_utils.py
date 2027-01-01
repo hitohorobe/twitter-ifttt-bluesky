@@ -1,8 +1,10 @@
+import logging
+
 import pytest
 
 from app.models.ogp_models import OGP
 from app.utils import ogp_utils
-from app.utils.ogp_utils import _get_ogp_from_requests, get_ogp
+from app.utils.ogp_utils import _get_ogp_from_bluesky, _get_ogp_from_requests, get_ogp
 
 
 class TestOgpUtils:
@@ -105,12 +107,71 @@ class TestOgpUtils:
         assert ogp.title == "Final Page"
 
 
-    def test_get_ogp_from_requests_redirect_without_location(self, mocker):
+    def test_get_ogp_from_requests_redirect_without_location(self, mocker, caplog):
         # Locationヘッダーの無い3xxの場合は、本当にアクセス不能なのでNoneを返す
         redirect_response = mocker.Mock(status_code=302, headers={})
         mocker.patch.object(ogp_utils.requests, "get", return_value=redirect_response)
-        ogp = _get_ogp_from_requests("https://short.example/abc", "UA")
+        with caplog.at_level(logging.INFO, logger="uvicorn.app"):
+            ogp = _get_ogp_from_requests("https://short.example/abc", "UA")
         assert ogp is None
+        assert "Location" in caplog.text
+        assert "https://short.example/abc" in caplog.text
+
+    def test_get_ogp_from_requests_logs_redirect_loop(self, mocker, caplog):
+        redirect_response = mocker.Mock(
+            status_code=302, headers={"Location": "https://loop.example/"}
+        )
+        mocker.patch.object(ogp_utils.requests, "get", return_value=redirect_response)
+        with caplog.at_level(logging.INFO, logger="uvicorn.app"):
+            ogp = _get_ogp_from_requests("https://loop.example/", "UA")
+        assert ogp is None
+        assert "loop" in caplog.text.lower()
+
+    def test_get_ogp_from_requests_logs_non_200(self, mocker, caplog):
+        response = mocker.Mock(status_code=403, text="Forbidden")
+        mocker.patch.object(ogp_utils.requests, "get", return_value=response)
+        with caplog.at_level(logging.WARNING, logger="uvicorn.app"):
+            ogp = _get_ogp_from_requests("https://blocked.example/", "UA")
+        assert ogp is None
+        assert "403" in caplog.text
+        assert "https://blocked.example/" in caplog.text
+
+    def test_get_ogp_from_requests_logs_missing_meta(self, mocker, caplog):
+        response = mocker.Mock(status_code=200, text="<html><head></head></html>")
+        mocker.patch.object(ogp_utils.requests, "get", return_value=response)
+        with caplog.at_level(logging.WARNING, logger="uvicorn.app"):
+            ogp = _get_ogp_from_requests("https://empty.example/", "UA")
+        assert ogp is None
+        assert "meta" in caplog.text.lower()
+        assert "https://empty.example/" in caplog.text
+
+    def test_get_ogp_from_requests_logs_exception(self, mocker, caplog):
+        mocker.patch.object(
+            ogp_utils.requests, "get", side_effect=RuntimeError("boom")
+        )
+        with caplog.at_level(logging.ERROR, logger="uvicorn.app"):
+            ogp = _get_ogp_from_requests("https://err.example/", "UA")
+        assert ogp is None
+        assert "https://err.example/" in caplog.text
+        assert "boom" in caplog.text
+
+    def test_get_ogp_from_bluesky_logs_non_200_and_error(self, mocker, caplog):
+        non_200 = mocker.Mock(status_code=503, text="Service Unavailable")
+        mocker.patch.object(ogp_utils.requests, "get", return_value=non_200)
+        with caplog.at_level(logging.WARNING, logger="uvicorn.app"):
+            assert _get_ogp_from_bluesky("https://example.com/1", "UA") is None
+        assert "503" in caplog.text
+        assert "https://example.com/1" in caplog.text
+
+        caplog.clear()
+        err_resp = mocker.Mock(
+            status_code=200, text='{"error": "blocked by host"}'
+        )
+        mocker.patch.object(ogp_utils.requests, "get", return_value=err_resp)
+        with caplog.at_level(logging.WARNING, logger="uvicorn.app"):
+            assert _get_ogp_from_bluesky("https://example.com/2", "UA") is None
+        assert "blocked by host" in caplog.text
+        assert "https://example.com/2" in caplog.text
 
 
     # GithubからCI実施時、AmazonにブロックされてCIでのテストが通らないため一旦コメントアウトする

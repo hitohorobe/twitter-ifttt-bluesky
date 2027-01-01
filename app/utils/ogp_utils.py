@@ -41,14 +41,36 @@ def _resolve_redirects(
         if 300 <= response.status_code < 400:
             location = response.headers.get("Location")
             if not location:
+                logger.warning(
+                    "OGP redirect missing Location header: status=%s url=%s",
+                    response.status_code,
+                    current_url,
+                )
                 return None
             next_url = urljoin(current_url, location)
             if next_url in visited:
+                logger.warning(
+                    "OGP redirect loop detected: from=%s to=%s",
+                    current_url,
+                    next_url,
+                )
                 return None
+            logger.info(
+                "OGP redirecting: status=%s from=%s to=%s",
+                response.status_code,
+                current_url,
+                next_url,
+            )
             visited.add(next_url)
             current_url = next_url
             continue
         return response
+    logger.warning(
+        "OGP exceeded max redirects (%s): start_url=%s last_url=%s",
+        MAX_OGP_REDIRECTS,
+        url,
+        current_url,
+    )
     return None
 
 
@@ -57,10 +79,19 @@ def _get_ogp_from_requests(
 ) -> Optional[OGP]:
     """Retrieve OGP using requests"""
     headers = {"User-Agent": user_agent}
+    logger.info("OGP fetch via requests started: url=%s", url)
     try:
         response = _resolve_redirects(url, headers, cookies)
 
-        if response is None or response.status_code != 200:
+        if response is None:
+            logger.warning("OGP fetch via requests failed to resolve response: url=%s", url)
+            return None
+        if response.status_code != 200:
+            logger.warning(
+                "OGP fetch via requests returned non-200 status: status=%s url=%s",
+                response.status_code,
+                url,
+            )
             return None
 
         soup = BeautifulSoup(response.text, "html.parser")
@@ -81,11 +112,13 @@ def _get_ogp_from_requests(
                 site_name=og_site_name.get("content") if og_site_name else None,  # type: ignore
                 type=og_type.get("content") if og_type else None,  # type: ignore
             )
+            logger.info("OGP fetch via requests succeeded: url=%s", url)
             return ogp
         else:
+            logger.warning("OGP meta tags not found in response: url=%s", url)
             return None
     except Exception as e:
-        logger.error(e)
+        logger.error("OGP fetch via requests error: url=%s error=%s", url, e)
         return None
 
 
@@ -93,17 +126,29 @@ def _get_ogp_from_bluesky(url: str, user_agent: str) -> Optional[OGP]:
     """Retrieve OGP using cardyb.bsky.app"""
     headers = {"User-Agent": user_agent}
     request_url = f"https://cardyb.bsky.app/v1/extract?url={url}"
+    logger.info("OGP fetch via cardyb started: url=%s", url)
     try:
         response = requests.get(
             request_url, headers=headers, timeout=BLUESKY_REQUEST_TIMEOUT
         )
         if response.status_code != 200:
+            logger.warning(
+                "OGP fetch via cardyb returned non-200 status: status=%s url=%s",
+                response.status_code,
+                url,
+            )
             return None
 
         response_obj = json.loads(response.text)
         if response_obj["error"]:
+            logger.warning(
+                "OGP fetch via cardyb returned error: url=%s error=%s",
+                url,
+                response_obj["error"],
+            )
             return None
 
+        logger.info("OGP fetch via cardyb succeeded: url=%s", url)
         return OGP(
             title=response_obj["title"],
             description=response_obj["description"],
@@ -111,7 +156,7 @@ def _get_ogp_from_bluesky(url: str, user_agent: str) -> Optional[OGP]:
             url=response_obj["url"] if response_obj["url"] else None,
         )
     except Exception as e:
-        logger.error(e)
+        logger.error("OGP fetch via cardyb error: url=%s error=%s", url, e)
         return None
 
 
@@ -125,6 +170,11 @@ def _get_ogp_from_amazon(url: str, user_agent: str) -> Optional[OGP]:
         try:
             res = requests.get(url, headers={"User-Agent": user_agent})
             if res.status_code != 200:
+                logger.warning(
+                    "OGP Amazon fallback returned non-200 status: status=%s url=%s",
+                    res.status_code,
+                    url,
+                )
                 return None
             soup = BeautifulSoup(res.text, "html.parser")
             title = soup.find("head").find("title").text
@@ -135,7 +185,7 @@ def _get_ogp_from_amazon(url: str, user_agent: str) -> Optional[OGP]:
                 url=TypeAdapter(HttpUrl).validate_python(url),
             )
         except Exception as e:
-            logger.error(e)
+            logger.error("OGP Amazon fallback error: url=%s error=%s", url, e)
             return None
 
     if ogp:
@@ -150,12 +200,15 @@ def get_ogp(url: str) -> Optional[OGP]:
     # if x.com or twitter.com -> use requests
     if url.find("x.com") != -1 or url.find("twitter.com") != -1:
         user_agent = "facebookexternalhit/1.1"
+        logger.info("Fetching OGP with requests (x/twitter): url=%s", url)
         return _get_ogp_from_requests(url, user_agent)
     if url.find("amazon.co.jp") != -1:
         user_agent = "Mozilla/5.0 (Windows NT 6.1; Win64; x64)"
+        logger.info("Fetching OGP with cardyb (amazon.co.jp): url=%s", url)
         return _get_ogp_from_bluesky(url, user_agent)
     if url.find("amzn.to") != -1:
         user_agent = "Mozilla/5.0 (Windows NT 6.1; Win64; x64)"
+        logger.info("Fetching OGP with cardyb (amzn.to): url=%s", url)
         return _get_ogp_from_bluesky(url, user_agent)
     # DMM/FANZAはcardyb.bsky.appでは取得できないため直接取得する。
     # 年齢確認ページにリダイレクトされないようCookieを付与する
@@ -166,16 +219,19 @@ def get_ogp(url: str) -> Optional[OGP]:
         or url.find("fanza.co.jp") != -1
     ):
         user_agent = "Mozilla/5.0 (Windows NT 6.1; Win64; x64)"
+        logger.info("Fetching OGP with requests (dmm/fanza): url=%s", url)
         return _get_ogp_from_requests(
             url, user_agent, cookies={"age_check_done": "1"}
         )
     # 楽天はcardyb.bsky.appでは取得できないため直接取得する
     if url.find("rakuten.co.jp") != -1 or url.find("r10.to") != -1:
         user_agent = "Mozilla/5.0 (Windows NT 6.1; Win64; x64)"
+        logger.info("Fetching OGP with requests (rakuten): url=%s", url)
         return _get_ogp_from_requests(url, user_agent)
     # elif url.find("amazon.co.jp") != -1:
     #    user_agent = "facebookexternalhit"
     #    return _get_ogp_from_requests(url, user_agent)
     else:
         user_agent = "Mozilla/5.0 (Windows NT 6.1; Win64; x64)"
+        logger.info("Fetching OGP with cardyb (default): url=%s", url)
         return _get_ogp_from_bluesky(url, user_agent)
